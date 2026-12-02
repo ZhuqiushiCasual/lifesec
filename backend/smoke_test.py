@@ -393,7 +393,8 @@ async def run() -> None:
 
         capped = mp.enforce_limit({k: "字" * 2000 for k in mp.SECTION_KEYS})
         check("超长画像会被按节截断到上限内",
-              len(mp.render(capped)) <= settings.portrait_char_limit, f"{len(mp.render(capped))} 字")
+              len(mp.render(capped, include_facts=False)) <= settings.portrait_char_limit,
+              f"{len(mp.render(capped, include_facts=False))} 字（facts 不占这个额度）")
 
         r = await c.get("/api/memory/library")
         lib = r.json()
@@ -966,6 +967,49 @@ async def run() -> None:
         check("锚点不存在返回 404", r.status_code == 404, r.text[:80])
         r = await c.get("/api/life/nearby?kind=food&id=x&want=picnic")
         check("非法意图被参数校验拦下", r.status_code == 422, r.text[:80])
+
+        # ── 回看筛选：心情 ──────────────────────────────────────────
+        # 心情是 events.type 的一个值（模型判定为情绪表达），不是「标签里有情绪」：
+        # 「游完泳心情好多了」这种带情绪标签的日常仍归事件档，两档互斥。
+        original_generate = ai_reply.generate
+
+        async def fake_feeling_generate(memory_block, history, user_text, existing_tags=None):
+            return {
+                "type": "feeling",
+                "reply": "先歇一会儿吧，别的都可以等。",
+                "title": None,
+                "content": "今天有点撑不住，想先歇一会儿。",
+                "entities": {},
+                "tags": ["情绪", "疲惫"],
+                "merge_event_id": None,
+            }
+
+        ai_reply.generate = fake_feeling_generate
+        try:
+            r = await c.post("/api/chat", json={"content": "今天有点撑不住，想先歇一会儿"})
+        finally:
+            ai_reply.generate = original_generate
+        check("心情对话 200", r.status_code == 200, r.text[:160])
+
+        r = await c.get("/api/life/timeline?domain=feeling&limit=300")
+        check("GET /api/life/timeline?domain=feeling 200", r.status_code == 200, r.text[:160])
+        feel_rows = r.json()
+        check(
+            "心情筛选只返回心情",
+            bool(feel_rows) and all(x["kind"] == "feeling" for x in feel_rows),
+            str([x["kind"] for x in feel_rows[:5]]),
+        )
+        check("心情条目仍是「事件」而不是洞察", all(x["item_kind"] == "event" for x in feel_rows))
+
+        all_rows = (await c.get("/api/life/timeline?limit=300")).json()
+        check(
+            "未筛选时事件与心情都在",
+            any(x["kind"] != "feeling" for x in all_rows) and len(all_rows) > len(feel_rows),
+            f"{len(all_rows)} 条全量 / {len(feel_rows)} 条心情",
+        )
+
+        r = await c.get("/api/life/timeline?domain=nope")
+        check("非法 domain 被参数校验拦下", r.status_code == 422, r.text[:80])
 
 async def main() -> None:
     print(f"数据库：{settings.database_url}")

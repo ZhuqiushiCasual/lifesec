@@ -34,7 +34,8 @@ from app.api import chat, date, ingest, insights, life, memory, messages, onboar
 from app.database import Base, async_session, engine
 from app.services import fitness, outing, place, scheduler
 from app.services.date_menu import ensure_seed
-from app.services.deps import ensure_default_user, verify_token
+from app.services.deps import DEFAULT_USER_ID, ensure_default_user, verify_token
+from app.services.memory import profile as mem_profile
 from app.services.ingest.sources import ensure_seed as ensure_ingest_sources
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -56,6 +57,8 @@ async def lifespan(app: FastAPI):
         # 地点拓扑：把领域表灌成 places（幂等，每次启动对齐一次；不会覆盖已补的坐标）
         await place.sync_from_domain(db)
         await ensure_ingest_sources(db)
+        # 画像底稿（backend/seed/portrait.md）：只在首次或 hash 变化时写入 facts 节
+        await mem_profile.ensure_seed_portrait(db, DEFAULT_USER_ID)
     task = scheduler.start()
     try:
         yield

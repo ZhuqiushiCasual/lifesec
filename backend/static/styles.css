@@ -159,7 +159,7 @@ body{
 
 /* ---------- 全屏视图（回看 / 安排） ---------- */
 .page-view{
-  position:fixed;inset:0;z-index:40;background:var(--bg);
+  position:fixed;inset:0 0 calc(57px + env(safe-area-inset-bottom)) 0;z-index:40;background:var(--bg);
   display:flex;flex-direction:column;overflow:hidden;
 }
 .page-view[hidden]{display:none}
@@ -669,4 +669,122 @@ body{
   border-left:2px solid var(--line2);padding:2px 0 2px 11px;margin:0 0 12px;
   font-size:13px;line-height:1.7;color:var(--ink2);
   display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
+}
+
+/* ================= 底部导航（对话 / 攻略 / 安排 / 回看） ================= */
+.tabs{
+  flex:0 0 auto;position:relative;z-index:60;display:flex;align-items:stretch;
+  border-top:1px solid var(--line);
+  background:rgba(250,245,236,.94);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  padding:5px 4px calc(5px + env(safe-area-inset-bottom));
+}
+.tabs button{
+  flex:1 1 0;display:flex;flex-direction:column;align-items:center;gap:3px;
+  border:0;background:transparent;padding:5px 0;cursor:pointer;
+  color:var(--ink3);font-family:inherit;font-size:10.5px;font-weight:650;letter-spacing:.02em;
+  transition:color .15s;
+}
+.tabs button:hover{color:var(--ink2)}
+.tabs button.on{color:var(--ink)}
+.tabs svg{width:22px;height:22px;stroke-width:1.7}
+
+/* ================= 流式回应（分档排版） ================= */
+.bubble.answer{
+  background:var(--card);border:1px solid var(--line);border-radius:14px;
+  padding:12px 14px;font-size:14.5px;line-height:1.72;color:var(--ink);
+  max-width:88%;align-self:flex-start;
+}
+.bubble.answer p{margin:0 0 9px}
+.bubble.answer p:last-child{margin-bottom:0}
+.bubble.answer .rich-h{font-weight:750;letter-spacing:-.1px;margin:13px 0 7px;font-size:14.5px}
+.bubble.answer .rich-h:first-child{margin-top:0}
+.bubble.answer .rich-li{position:relative;padding-left:14px;margin:0 0 5px}
+.bubble.answer .rich-li::before{
+  content:"";position:absolute;left:2px;top:9px;width:4px;height:4px;border-radius:50%;background:var(--ink3);
+}
+.bubble.answer b{font-weight:750}
+.bubble.answer .cursor{
+  display:inline-block;width:6px;height:15px;margin-left:2px;vertical-align:-2px;
+  background:var(--ink3);animation:blink 1s step-end infinite;
+}
+@keyframes blink{50%{opacity:0}}
+
+/* ================= 攻略 ================= */
+.seg{
+  flex:0 0 auto;display:flex;gap:5px;padding:4px;margin:12px 18px 0;
+  background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  width:calc(100% - 36px);max-width:724px;
+}
+.seg button{
+  flex:1 1 0;border:0;background:transparent;padding:7px 0;border-radius:9px;
+  font-family:inherit;font-size:13px;font-weight:650;color:var(--ink2);cursor:pointer;
+}
+.seg button.on{background:var(--card);color:var(--ink);border:1px solid var(--line)}
+
+.guide-filters{
+  flex:0 0 auto;display:flex;gap:7px;padding:11px 18px 4px;
+  width:100%;max-width:760px;margin:0 auto;
+  overflow-x:auto;scrollbar-width:none;
+}
+.guide-filters::-webkit-scrollbar{display:none}
+.guide-filters button{
+  flex:0 0 auto;font-family:inherit;font-size:12.5px;padding:5px 12px;border-radius:20px;
+  border:1px solid var(--line);background:var(--card);color:var(--ink2);cursor:pointer;
+}
+.guide-filters button.on{background:var(--ink);border-color:var(--ink);color:var(--card)}
+
+.gcards{
+  display:flex;flex-direction:column;gap:13px;
+  padding:10px 18px 26px;width:100%;max-width:760px;margin:0 auto;
+}
+.gcard{
+  border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--card);
+  cursor:pointer;transition:border-color .15s;
+}
+.gcard:hover{border-color:var(--ink3)}
+.gcover{
+  position:relative;height:132px;display:flex;flex-direction:column;justify-content:flex-end;
+  padding:13px;overflow:hidden;
+}
+.gcover::after{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(180deg,rgba(255,255,255,.05) 0%,rgba(255,255,255,0) 40%,rgba(30,26,20,.55) 100%);
+}
+.gcover .gmark{
+  position:absolute;right:-8px;top:-26px;font-size:104px;font-weight:800;line-height:1;
+  color:rgba(255,255,255,.10);letter-spacing:-6px;pointer-events:none;
+}
+.gname{position:relative;z-index:2;color:#fff;font-size:20px;font-weight:750;letter-spacing:-.4px}
+.gmeta{position:relative;z-index:2;color:rgba(255,255,255,.86);font-size:11.5px;margin-top:3px}
+.gcov-lake{background:linear-gradient(150deg,#A9BEB6,#6D8A83 45%,#39534F)}
+.gcov-hill{background:linear-gradient(150deg,#B8BC96,#7E8F5C 48%,#4E5D36)}
+.gcov-hall{background:linear-gradient(150deg,#D8C8AE,#A99780 48%,#6E5F4C)}
+.gcov-street{background:linear-gradient(150deg,#DCC0A4,#C4704F 50%,#8A4830)}
+.gcov-park{background:linear-gradient(150deg,#C6D1AC,#8D9E70 48%,#55663F)}
+.gcov-fit{background:linear-gradient(150deg,#C79A85,#A9765C 50%,#7C5241)}
+.gbody{padding:11px 13px 13px}
+.gbody p{margin:0;font-size:13px;line-height:1.68;color:var(--ink2)}
+.grow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
+.grow .chip{font-size:11px;color:var(--ink2);background:var(--bg);border:1px solid var(--line);padding:2px 8px;border-radius:20px}
+
+.gfood{display:flex;gap:11px;overflow-x:auto;padding:2px 18px 6px;scrollbar-width:none;scroll-behavior:smooth}
+.gfood::-webkit-scrollbar{display:none}
+.gfood .gcard{flex:0 0 148px}
+.gfood img{width:100%;height:104px;object-fit:cover;display:block;background:var(--panel)}
+.gfood .gbody{padding:9px 11px 11px}
+.gfood .fname{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gfood .fmeta{font-size:11px;color:var(--ink3);margin-top:3px}
+
+.gex-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px;padding:10px 18px 26px;width:100%;max-width:760px;margin:0 auto}
+.gex{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--card);cursor:pointer}
+.gex .gcover{height:96px;padding:9px;justify-content:flex-end}
+.gex .gname{font-size:14px}
+.gex .gbody{padding:8px 10px 10px}
+.gex .fname{font-size:13px;font-weight:700}
+.gex .fmeta{font-size:10.5px;color:var(--ink3);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.gsection{
+  width:100%;max-width:760px;margin:0 auto;padding:16px 18px 2px;
+  font-size:11.5px;letter-spacing:.1em;color:var(--ink3);font-weight:700;
 }

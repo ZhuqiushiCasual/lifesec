@@ -337,6 +337,8 @@ function renderRecall() {
   if (!RV.items.length) {
     body.innerHTML = RV.place
       ? `<div class="page-empty">这个地点还没有记录。</div>`
+      : RV.filter === 'feeling'
+      ? `<div class="page-empty">还没有心情记录。<br>难受、开心、睡不着的那些话，会被记到这里。</div>`
       : `<div class="page-empty">这里还没有站点。<br>回到聊天说一句，线就会从这里长出来。</div>`;
     return;
   }
@@ -394,10 +396,15 @@ async function loadRecall() {
   try {
     let url = '/api/life/timeline?limit=200';
     if (RV.place) url += `&place=${encodeURIComponent(RV.place)}`;
+    // 心情由服务端筛（domain=feeling）：它是 events.type 的一类，
+    // 客户端筛会被 limit 截断——心情一天一条，攒几个月就沉到窗口外了
+    if (RV.filter === 'feeling') url += '&domain=feeling';
     const items = await api(url);
     RV.items = items
-      .filter((it) => RV.filter !== 'record' || it.item_kind === 'event')
+      // 「事件」不含心情：心情有单独一档，两档互斥，加起来就是「全部」里的人说的部分
+      .filter((it) => RV.filter !== 'record' || (it.item_kind === 'event' && it.kind !== 'feeling'))
       .filter((it) => RV.filter !== 'insight' || it.item_kind === 'insight')
+      .filter((it) => RV.filter !== 'feeling' || it.kind === 'feeling')
       .map((it) => ({ ...it, _kind: it.item_kind }));
     renderRecall();
   } catch (e) {
@@ -1079,27 +1086,40 @@ async function loadPlan() {
 }
 
 /* ---------- 视图切换 ---------- */
-function syncView() {
+/* ---------- 底部导航（对话 / 攻略 / 安排 / 回看） ---------- */
+const TAB_HASH = { chat: '#/today', guide: '#/guide', plan: '#/plan', recall: '#/recall' };
+const TAB_VIEW = { guide: '#guide-view', plan: '#plan-view', recall: '#recall-view' };
+
+function currentTab() {
   const h = location.hash;
-  const isRecall = h === '#/recall';
-  const isPlan = h === '#/plan';
-  const recall = $('#recall-view');
-  const plan = $('#plan-view');
-  if (recall) recall.hidden = !isRecall;
-  if (plan) plan.hidden = !isPlan;
-  if (isRecall) {
+  if (h === '#/guide') return 'guide';
+  if (h === '#/plan') return 'plan';
+  if (h === '#/recall') return 'recall';
+  return 'chat';
+}
+
+function setTab(tab) {
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+}
+
+function syncView() {
+  const tab = currentTab();
+  setTab(tab);
+  Object.entries(TAB_VIEW).forEach(([key, sel]) => {
+    const el = $(sel);
+    if (el) el.hidden = key !== tab;
+  });
+  if (tab === 'recall') {
     updateRecallSub();
     loadRecall();
   }
-  if (isPlan) loadPlan();
+  if (tab === 'plan') loadPlan();
+  if (tab === 'guide') loadGuide();
 }
 
 function closeView() {
-  if (location.hash === '#/recall' || location.hash === '#/plan') {
-    location.hash = '#/today';
-  } else {
-    syncView();
-  }
+  if (location.hash && location.hash !== '#/today') location.hash = '#/today';
+  else syncView();
 }
 
 /* ---------- 洞察详情（总结 / 详情 / 原文） ---------- */
@@ -1160,26 +1180,208 @@ async function send() {
   input.value = '';
   autosize();
   render();
-  stream.insertAdjacentHTML(
-    'beforeend',
-    `<div class="row sec" id="pending"><div class="bubble quiet thinking">正在想</div></div>`
-  );
+
+  const holder = document.createElement('div');
+  holder.className = 'row sec';
+  holder.innerHTML = '<div class="bubble answer"><span style="color:var(--ink3)">正在想…</span></div>';
+  stream.appendChild(holder);
   stream.scrollTop = stream.scrollHeight;
+  const live = holder.querySelector('.bubble');
+
+  let text = '';
+  let finalData = null;
 
   try {
-    const res = await api('/api/chat', { method: 'POST', body: JSON.stringify({ content }) });
-    if (res && res.merged) toast('并入了今天已有的一件事');
-    await loadAll();
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Token': getToken() || '' },
+      body: JSON.stringify({ content }),
+    });
+    if (res.status === 401) {
+      askToken();
+      throw new Error('需要 token');
+    }
+    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 2);
+        if (!block.startsWith('data: ')) continue;
+        let ev;
+        try { ev = JSON.parse(block.slice(6)); } catch { continue; }
+        if (ev.event === 'delta') {
+          text += ev.text;
+          live.innerHTML = renderRich(text) + '<span class="cursor"></span>';
+          stream.scrollTop = stream.scrollHeight;
+        } else if (ev.event === 'done') {
+          finalData = ev.data;
+        }
+      }
+    }
   } catch (e) {
     toast('发送失败：' + e.message);
     items = items.filter((m) => m.id !== 'local');
+    holder.remove();
     render();
-  } finally {
-    $('#pending')?.remove();
     input.disabled = false;
-    input.focus();
     btn.disabled = !input.value.trim();
+    return;
   }
+
+  input.disabled = false;
+  input.focus();
+  btn.disabled = !input.value.trim();
+
+  if (finalData) {
+    if (finalData.merged) toast('并入了今天已有的一件事');
+    await loadAll();
+  } else {
+    holder.remove();
+    await loadAll();
+  }
+}
+
+/* 回应正文：纯文本 + 简单标记（**加粗** / - 分点 / ## 小标题） */
+function renderRich(text) {
+  const lines = String(text || '').split(/\n+/);
+  let html = '';
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (!t) continue;
+    if (/^#{1,4}\s+/.test(t)) {
+      html += `<div class="rich-h">${richInline(t.replace(/^#{1,4}\s+/, ''))}</div>`;
+    } else if (/^[-·•]\s+/.test(t)) {
+      html += `<div class="rich-li">${richInline(t.replace(/^[-·•]\s+/, ''))}</div>`;
+    } else {
+      html += `<p>${richInline(t)}</p>`;
+    }
+  }
+  return html || '<p></p>';
+}
+
+function richInline(s) {
+  return esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+}
+
+/* ---------- 攻略 ---------- */
+let guideSeg = 'hangzhou';
+let guideKind = 'all';
+let guideData = null;
+
+const GUIDE_KINDS = ['全部', '景点', '公园', '街区', '展馆'];
+const GUIDE_PARTS = ['全部', '胸', '背', '腿', '臀', '肩', '手臂', '核心', '全身'];
+const COVER_CLASS = { 景点: 'gcov-hill', 公园: 'gcov-park', 街区: 'gcov-street', 展馆: 'gcov-hall' };
+
+async function loadGuide() {
+  const body = $('#guide-body');
+  if (!body) return;
+  if (!guideData) {
+    body.innerHTML = '<div class="page-empty">加载中…</div>';
+    try {
+      const [outing, food, workout] = await Promise.all([
+        api('/api/life/options?kind=outing'),
+        api('/api/life/options?kind=food'),
+        api('/api/life/options?kind=workout'),
+      ]);
+      guideData = { outing: outing || [], food: food || [], workout: workout || [] };
+    } catch (e) {
+      body.innerHTML = `<div class="page-empty">攻略加载失败：${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  renderGuideFilters();
+  renderGuide();
+}
+
+function renderGuideFilters() {
+  const row = $('#guide-filters');
+  if (!row) return;
+  const names = guideSeg === 'hangzhou' ? GUIDE_KINDS : GUIDE_PARTS;
+  row.innerHTML = names
+    .map((n) => {
+      const v = n === '全部' ? 'all' : n;
+      return `<button data-gk="${esc(v)}" class="${v === guideKind ? 'on' : ''}">${esc(n)}</button>`;
+    })
+    .join('');
+}
+
+function renderGuide() {
+  const body = $('#guide-body');
+  const sub = $('#guide-sub');
+  if (!body || !guideData) return;
+
+  if (guideSeg === 'hangzhou') {
+    const list = guideData.outing.filter((it) => guideKind === 'all' || (it.meta || {}).kind === guideKind);
+    if (sub) sub.textContent = `${guideData.outing.length} 个地方 · ${guideData.food.length} 家店`;
+    body.innerHTML =
+      (list.length
+        ? `<div class="gcards">${list.map(spotCard).join('')}</div>`
+        : '<div class="page-empty">这一类还没有条目</div>') +
+      (guideData.food.length
+        ? `<div class="gsection">吃一顿</div><div class="gfood">${guideData.food.slice(0, 12).map(foodCard).join('')}</div>`
+        : '');
+    return;
+  }
+
+  const list = guideData.workout.filter((it) => {
+    if (guideKind === 'all') return true;
+    return ((it.meta || {}).body_part || '') === guideKind;
+  });
+  if (sub) sub.textContent = `${guideData.workout.length} 个动作 · 按部位排`;
+  body.innerHTML = list.length
+    ? `<div class="gex-grid">${list.map(exCard).join('')}</div>`
+    : '<div class="page-empty">这一类还没有动作</div>';
+}
+
+function spotCard(it) {
+  const m = it.meta || {};
+  const cls = COVER_CLASS[m.kind] || 'gcov-lake';
+  const mark = (it.name || '').slice(0, 1);
+  return `<article class="gcard" data-gtype="outing" data-gid="${esc(it.id)}">
+    <div class="gcover ${cls}">
+      <span class="gmark">${esc(mark)}</span>
+      <span class="gname">${esc(it.name)}</span>
+      <span class="gmeta">${esc(m.kind || '')} · ${esc(m.area || '')}</span>
+    </div>
+    <div class="gbody">
+      <p>${esc(m.note || it.subtitle || '')}</p>
+      <div class="grow">${(it.tags || []).slice(0, 3).map((t) => `<span class="chip">${esc(t)}</span>`).join('')}</div>
+    </div>
+  </article>`;
+}
+
+function foodCard(it) {
+  const m = it.meta || {};
+  const cover = m.cover || m.photo || '';
+  return `<article class="gcard" data-gtype="food" data-gid="${esc(it.id)}">
+    ${cover ? `<img src="${esc(cover)}" alt="${esc(it.name)}" loading="lazy">` : ''}
+    <div class="gbody">
+      <div class="fname">${esc(it.name)}</div>
+      <div class="fmeta">${esc(it.subtitle || '')}${m.price ? ' · 人均 ' + esc(m.price) : ''}</div>
+    </div>
+  </article>`;
+}
+
+function exCard(it) {
+  const m = it.meta || {};
+  const mark = (m.body_part || '练').slice(0, 1);
+  return `<article class="gex" data-gtype="workout" data-gid="${esc(it.id)}">
+    <div class="gcover gcov-fit">
+      <span class="gmark">${esc(mark)}</span>
+      <span class="gname">${esc(it.name)}</span>
+    </div>
+    <div class="gbody">
+      <div class="fmeta">${esc(it.subtitle || '')}</div>
+    </div>
+  </article>`;
 }
 
 /* ---------- 待办勾选 ---------- */
@@ -1667,6 +1869,47 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('hashchange', syncView);
 
+/* ---------- 底部导航 ---------- */
+document.querySelectorAll('#tabs button').forEach((b) => {
+  b.addEventListener('click', () => {
+    const h = TAB_HASH[b.dataset.tab] || '#/today';
+    if (location.hash === h) syncView();
+    else location.hash = h;
+  });
+});
+
+/* ---------- 攻略：分段 / 筛选 / 打开详情 ---------- */
+on('#guide-seg', 'click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  guideSeg = b.dataset.gseg;
+  guideKind = 'all';
+  document.querySelectorAll('#guide-seg button').forEach((x) => x.classList.toggle('on', x === b));
+  renderGuideFilters();
+  renderGuide();
+});
+
+on('#guide-filters', 'click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  guideKind = b.dataset.gk;
+  document.querySelectorAll('#guide-filters button').forEach((x) => x.classList.toggle('on', x === b));
+  renderGuide();
+});
+
+on('#guide-body', 'click', (e) => {
+  const card = e.target.closest('.gcard, .gex');
+  if (!card) return;
+  const kind = card.dataset.gtype;
+  const id = card.dataset.gid;
+  if (!kind || !id) return;
+  try {
+    openOptionDetail(kind, id);
+  } catch (err) {
+    toast('这条还没有详情');
+  }
+});
+
 /* ---------- 启动 ---------- */
 (function init() {
   const d = new Date();
@@ -1681,5 +1924,7 @@ window.addEventListener('hashchange', syncView);
       if (btn) btn.hidden = !!data.answered;
     })
     .catch((e) => console.warn('[selfsec] 取不到问卷状态，画像入口保持隐藏：', e.message));
-  if (location.hash === '#/recall' || location.hash === '#/plan') syncView();
+  syncView();
+  // 浏览器恢复 #/xxx 有时比脚本晚一拍：补一次，否则直接打开 /#/guide 会停在对话页
+  setTimeout(syncView, 60);
 })();

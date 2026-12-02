@@ -37,10 +37,16 @@ async def as_history(db: AsyncSession, user_id: str, limit: int | None = None) -
         )
     ).scalars().all()
 
-    return [
-        {"role": "user" if m.role == ROLE_ME else "assistant", "content": m.content}
-        for m in reversed(rows)
-    ]
+    out: list[dict] = []
+    for m in reversed(rows):
+        if m.role == ROLE_ME:
+            out.append({"role": "user", "content": m.content})
+        else:
+            # 回复按它自己当初的输出格式回填（带 <reply> 包裹）：
+            # 历史里全是裸文本时，模型会照着模仿，下一轮就懒得写 <archive> 了，
+            # 于是"该不该记"的判断整段丢失
+            out.append({"role": "assistant", "content": f"<reply>\n{m.content}\n</reply>"})
+    return out
 
 
 async def user_turns(db: AsyncSession, user_id: str, limit: int | None = None) -> list[dict]:

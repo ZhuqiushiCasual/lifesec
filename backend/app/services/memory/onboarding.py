@@ -117,7 +117,7 @@ QUESTIONS: list[dict] = [
     },
 ]
 
-_ORDER = ("identity", "style", "avoid", "current", "insight")
+_ORDER = ("facts", "identity", "style", "avoid", "current", "insight")
 
 
 def questions() -> list[dict]:
@@ -171,7 +171,8 @@ async def answered(db: AsyncSession, user_id: str) -> bool:
 
 async def preview(db: AsyncSession, user: User, answers: dict) -> dict:
     """可审阅提案：先看"我看到的是这样"，确认后再落盘。"""
-    sections = draft_sections(answers)
+    sections = {k: "" for k in mem_profile.SECTION_KEYS}
+    sections.update(draft_sections(answers))
     return {"sections": sections, "text": mem_profile.render(sections)}
 
 
@@ -218,6 +219,8 @@ async def apply(db: AsyncSession, user: User, answers: dict) -> dict:
     prev_sources = dict(row.sources or {})
     filled = {k: v for k, v in sections.items() if v}
     merged = {k: (sections.get(k) or prev_sections.get(k) or "") for k in _ORDER}
+    # facts 是人工维护的稳定层：问卷永远不覆盖它，只沿用原值
+    merged["facts"] = prev_sections.get("facts") or ""
     cap = mem_profile.enforce_limit(merged)
 
     sources = dict(prev_sources)

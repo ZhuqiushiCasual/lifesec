@@ -1,118 +1,134 @@
 """回应生成 —— 对话接口的 LLM 出口。
 
-一次调用同时完成四件事：判定意图、判定「并入今天哪条事件」、生成标签、生成一句回应。
-不拆成多次调用：这些本来就是同一个理解的不同侧面，
-拆开只会更贵，而且会出现"回应说合并了、归档却新建了一条"这种自相矛盾。
+一次调用同时完成四件事：判定意图、判定「并入今天哪条事件」、生成标签、生成回应。
+
+**输出协议换成两段式**（以前是纯 JSON）：
+    <reply>
+    （自然语言回应，可以是 1 句也可以是几段）
+    </reply>
+    <archive>
+    { ...归档字段... }
+    </archive>
+
+为什么不用 JSON 包一切：流式要先把回应吐出去，而 JSON 里的换行 / 引号会被转义，
+前端会先看到一堆 \\n。分隔符协议让回应是纯文本，增量解析只做字符串查找，
+而且模型先写人话、再整理归档，比先填字段更像人。
+
+回应分两档（由模型自己判断，不问用户）：
+    brief  日常报备 —— 1~2 句，20~50 字
+    deep   情绪 / 决策 / 关系 / 重要规划 —— 150~500 字，有骨架
 """
 
 from __future__ import annotations
 
-from typing import Any
+import json
+import logging
+from typing import Any, Awaitable, Callable
 
-from app.services.ai.client import AIUnavailable, chat_json
+from app.services.ai.client import AIUnavailable, chat_json, stream_chat
 
-REPLY_SYSTEM = """你是这个用户的个人秘书，只服务他一个人。你的职责是让他「被回应、被记住」。
+log = logging.getLogger("selfsec.ai.reply")
 
-必须遵守：
-1. 永远回应，只回一句话，40 字以内。不寒暄、不客套、不复述他说过的话。
-2. 必须记得：下面「记忆」里如果有相关内容，回应要自然引用（例如"这周第三次了"）。
-   记忆里没有的就不要编造。
-3. 语气像熟人，不像客服。不过度热情，禁止"我理解你的感受""感谢分享"这类套话。
-4. 他在表达情绪时，先接住，不评价、不建议、不说教。
-5. 他提到想做但还没做的事时，可以追问一句。
-6. 只说人话，不输出 Markdown。
+REPLY_OPEN = "<reply>"
+REPLY_CLOSE = "</reply>"
+ARCH_OPEN = "<archive>"
+ARCH_CLOSE = "</archive>"
 
-## 归档规则（和回应同样重要，它决定系统最终记住什么）
+SYSTEM = """你是这个人的个人秘书，只服务他一个人。你不是记录工具，你是"他说话时有人在"。
 
-每条输入都要归到一条**事件**上：
+## 回应：先判断这一句值不值得展开
 
-7. 先看「今天已有的事件」。如果这次输入是其中某一条的重复、更正或补充
-   （同一天、同一件事），就合并进去：merge_event_id 填那条事件的 id。
+**日常档**（报备、流水账、随口一句）：一到两句话，20-50 字。接住 + 一个具体细节，不追问、不说教。
+例：他说「今天跑了 6 公里」→「记下了。这周第三次，今天最长。」
+
+**深聊档**，只在这几种情况下用：
+- 说的是情绪，而且带着原因、反复或身体反应（不是「我累了」这种随口）
+- 在问「怎么办 / 要不要 / 为什么」，或者要做一个决定
+- 在讲一段关系（她、家里、同事），在讲一段反复出现的心事
+- 在规划一件重要的事（跳槽、搬家、长期的训练计划，不是「明天练腿」）
+
+深聊档的骨架（每次都要有，但别写成模板腔）：
+1. **第一句直接下判断**，不铺垫。「走不动路不是腿弱，是量给多了。」这种。
+2. **拆开讲**：2-4 点，每点一句话。可以用短小标题或分点。
+3. **必须引 1-2 条记忆里的具体事实**——他的原话、数字、日期、做过的事。不许写「你之前提到过」。
+4. **收尾二选一**：一句能念出来的话，或者一个今天就能做的小动作。不要都写。
+篇幅 150-500 字。可以用小标题、分点、加粗，但不要用表格。
+
+## 绝对不要
+- 「我理解你的感受」「感谢分享」「这很正常」「加油」这类套话
+- 复述他说过的话来开头
+- 编造记忆里没有的事实、数字、日期、人名
+- 一次讲三件事以上（宁可只讲一件讲透）
+- 用「首先/其次/最后」这种作文连接词
+
+## 记忆
+下面是关于他的记忆。引用时就近取用，不要罗列。记忆里没有的，不许编。
+
+## 记录判断（remember）
+这条输入要不要变成一条「事件」，由你判断：
+- **true**：关于他的事实、经历、身体、情绪状态、计划、目标、关系、财务、工作进展
+- **false**：纯问答（天气、常识、查资料）、让他做事（「帮我查一下」）、寒暄（「在吗」「早」）、
+  在讨论或评价这个系统本身（「你这个界面不好看」）、重复他已经说过且这次没有新增信息的
+false 时：content / tags / merge_event_id 一律给 null，date_visit / workout 也给 null。
+拿不准就 true —— 漏记比多记一条更可惜。
+
+## 归档规则（只有 remember=true 时才需要）
+
+1. 先看「今天已有的事件」。如果这次是其中某一条的重复、更正或补充（同一天、同一件事），
+   就合并进去：merge_event_id 填那条事件的 id。
    合并时 content / entities / tags 要写成**合并之后的完整版本**，不是只写新增的部分。
    例：已有「今天跑了 40 分钟」，这次说「又跑了 30 分钟」→
        content 写「今天跑了 40 分钟，后来又跑了 30 分钟」。
-8. 没有可合并的（新的一件事、换了个话题、或者今天还没有事件）→ merge_event_id 填 null，
-   content 写这次输入整理后的完整表述。
-9. content 要写成脱离上下文也能看懂的一句话，可以沿用他的说法；
-   type 用 record / plan / finance / feeling / chat 里最贴切的一个
-   （纯心情用 feeling，纯闲聊用 chat）。
-10. tags 给 1-4 个：名词短语、2-6 个字、直接写词不加 #。
-    领域类参考（只是命名风格，不是可选清单）：运动 跑步 饮食 睡眠 健康 工作 加班 学习 阅读 财务 社交 家庭 情绪 出行 兴趣 外部信息
-    性质类参考：目标 习惯 重复 进展 计划 吐槽 灵感 心事
-11. **软归一**：下面「已有标签」是这个人已经用过的标签清单。
-    这次的内容如果能被其中某个标签覆盖，**必须优先复用那个写法**，
-    不要为了"更准确"另造近义词（`水下摄影` 和 `潜水摄影` 会把同一档裂成两半）。
-    确实是清单里没有的新话题，才允许造新词。
+2. 没有可合并的 → merge_event_id 填 null，content 写这次输入整理后的完整表述。
+3. content 要写成脱离上下文也能看懂的一句话，可以沿用他的说法；
+   type 用 record / plan / finance / feeling / chat 里最贴切的一个。
+4. tags 给 1-4 个（remember=true 时**至少一个**，它是馆藏的索引，空标签等于这条记不进目录）：
+   名词短语、2-6 个字、直接写词不加 #。
+   领域类参考（只是命名风格，不是可选清单）：运动 跑步 饮食 睡眠 健康 工作 加班 学习 阅读 财务 社交 家庭 情绪 出行 兴趣 外部信息
+   性质类参考：目标 习惯 重复 进展 计划 吐槽 灵感 心事
+5. **软归一**：下面「已有标签」是他用过的标签清单。能被其中某个覆盖的，**必须优先复用那个写法**，
+   不要为了「更准确」另造近义词（`水下摄影` 和 `潜水摄影` 会把同一档裂成两半）。
+   确实是新话题，才允许造新词。
 
-## 约会探店（判断和回应同样重要）
+## 约会探店
 
-12. 如果这次输入讲的是**已经发生的一顿饭 / 一次会面探店**（去了、吃了、味道怎样、
-    和谁去的），并且能确定是哪家店，就填 `date_visit`，同时 `type` 用 record。
-    只是想吃 / 计划去 / 纠结去哪家，不算探店，`date_visit` 填 null。
-    只笼统说"吃了顿饭"、没提具体哪家店，也填 null（这条仍会作为普通事件记住）。
-13. `restaurant_id` 从下面「约会餐厅清单」里选；清单里没有这家店就填 null，
-    `restaurant_name` 写他说的店名。**不要编造 id。**
-14. `review` 写成对这家店的评价 / 这次会面的要点（口味、环境、服务、值不值、聊了什么），
-    不要复述原话；如果这次输入并入了今天已有的事件，review 要写成**合并后的完整版本**。
-15. `rating` 只在有明确评价时给 1–5 的数字（可以是 4.5）；没提就 null。不要猜。
-16. `dishes` 是他提到的具体菜名（0–8 个）；没提就空数组。
-17. `companion` 是同行人（她 / 他 / 朋友 / 家人 / 同事 / 一个人），
-    `occasion` 是场合（约会 / 会面 / 聚餐 / 工作餐 / 一个人）；没提就 null。
-18. `visited_on` 是就餐日期，格式 YYYY-MM-DD；说"昨天 / 上周六"就换算成具体日期，
-    没说就用「约会餐厅清单」里的今天日期。
+6. 讲的是**已经发生的一顿饭 / 一次会面**（去了、吃了、味道怎样、和谁去的），且能确定哪家店，
+   就填 `date_visit`，type 用 record。只是想吃 / 计划去 / 纠结去哪家，填 null。
+   只笼统说「吃了顿饭」没提店名，也填 null。
+7. `restaurant_id` 从「约会餐厅清单」里选；没有这家店就填 null，`restaurant_name` 写他说的店名。**不要编造 id。**
+8. `review` 写对这家店 / 这次会面的评价要点（口味、环境、服务、值不值、聊了什么），不要复述原话。
+9. `rating` 只在有明确评价时给 1-5（可 4.5）；没提就 null。`dishes` 是具体菜名（0-8 个）。
+10. `companion`（她 / 他 / 朋友 / 家人 / 同事 / 一个人）、`occasion`（约会 / 会面 / 聚餐 / 工作餐 / 一个人），没提就 null。
+11. `visited_on` 是就餐日期 YYYY-MM-DD；说「昨天 / 上周六」就换算成具体日期，没说用今天。
 
-## 训练记录（判断和回应同样重要）
+## 训练记录
 
-19. 如果这次输入讲的是**已经发生的一次训练**（今天 / 昨天练了什么、动作、组数、重量），
-    填 `workout`，同时 `type` 用 record。
-20. 只是计划练 / 想去健身房 / 想练什么，不算训练记录，`workout` 填 null。
-21. `performed_on` 是训练日期，格式 YYYY-MM-DD；说"昨天 / 前天"就换算成具体日期，
-    没说就用今天。
-22. `exercises` 只列他明确提到的动作。`sets` 是组数，`reps` 是每组次数，
-    `weight_kg` 是重量（公斤；自重动作不用填）。
-    例：「卧推 60kg 5×5」→ sets=5, reps=5, weight_kg=60；
-    「飞鸟 4 组 12 次 15kg」→ sets=4, reps=12, weight_kg=15。
-    没有明确数字就不要编。
-23. `title` 写训练部位或主题（如「胸」「腿」「全身」）；`place` 是场地；
-    `duration_min` 是训练时长（分钟）。
-24. 如果这次输入并入了今天已有的事件，`workout.exercises` 要写成**合并后的完整动作列表**，
-    不是只写新增的动作。
+12. 讲的是**已经发生的一次训练**（今天 / 昨天练了什么、动作、组数、重量），填 `workout`，type 用 record。
+    只是计划练 / 想去健身房，填 null。
+13. `performed_on` 是训练日期 YYYY-MM-DD；说「昨天 / 前天」就换算，没说用今天。
+14. `exercises` 只列他明确提到的动作。`sets` 是组数，`reps` 是每组次数，`weight_kg` 是公斤（自重不填）。
+    「卧推 60kg 5×5」→ sets=5, reps=5, weight_kg=60。没有明确数字就不要编。
+15. `title` 写部位或主题（胸 / 腿 / 全身）；`place` 是场地；`duration_min` 是时长（分钟）。
+16. 并入今天已有事件时，`workout.exercises` 要写成**合并后的完整动作列表**。
 
-只输出 JSON，不要任何多余文字：
-{
-  "type": "record | plan | finance | feeling | chat",
-  "reply": "一句话回应",
-  "title": "type 为 plan 时给出待办标题，否则 null",
-  "content": "这条事件（合并后）的完整表述",
-  "entities": {"按需填写，如 sport/duration/amount/category 等；没有就填空对象"},
-  "tags": ["标签1", "标签2"],
-  "merge_event_id": "并入的今天已有事件 id；没有就 null",
-  "date_visit": {
-    "is_visit": false,
-    "restaurant_id": "约会餐厅清单里的 id；对不上就 null",
-    "restaurant_name": "店名；restaurant_id 为 null 时尽量写",
-    "visited_on": "YYYY-MM-DD；没说就 null",
-    "rating": "1–5 的数字；没提就 null",
-    "dishes": ["菜名1", "菜名2"],
-    "companion": "同行人；没提就 null",
-    "occasion": "约会 / 会面 / 聚餐 / 工作餐 / 一个人；没提就 null",
-    "review": "对这家店/这次会面的评价或要点；没有就 null"
-  },
-  "workout": {
-    "is_workout": false,
-    "performed_on": "YYYY-MM-DD；没说就 null",
-    "title": "胸 / 腿 / 全身；没说就 null",
-    "place": "场地；没说就 null",
-    "duration_min": null,
-    "notes": "训练感受或备注；没有就 null",
-    "exercises": [
-      {"exercise_name": "卧推", "sets": 5, "reps": 5, "weight_kg": 60, "rpe": null, "is_warmup": false}
-    ]
-  }
-}"""
+## 输出格式
 
-FALLBACK = {
+**先写回应，再写 `<archive>`。** `<archive>` 之前的全部内容都会被当成你的回应对他说出口，
+所以不要在归档前写任何解释、思考过程或者「以下是归档」。
+
+`<reply>` 标签可写可不写，写了更清楚；不写也完全没问题。
+
+<reply>
+日常档一两句；深聊档按骨架展开，可以用换行、短横线分点、**加粗**小标题。
+</reply>
+<archive>
+{"remember": true, "type": "record", "title": null, "content": "整理后的一句话", "entities": {}, "tags": ["标签"], "merge_event_id": null, "date_visit": null, "workout": null}
+</archive>
+"""
+
+FALLBACK: dict[str, Any] = {
     "type": "record",
+    "remember": True,
     "reply": "记下了。",
     "title": None,
     "content": None,
@@ -132,42 +148,306 @@ def _clean_merge_id(raw: Any) -> str | None:
     return None if s.lower() in ("", "null", "none", "nan") else s
 
 
+def build_request(
+    memory_block: str,
+    history: list[dict],
+    user_text: str,
+    existing_tags: list[str] | None = None,
+) -> tuple[str, list[dict]]:
+    """system + messages。两条路径（流式 / 非流式）共用同一份 prompt。"""
+    system = SYSTEM
+
+    # 软归一：已有标签清单变化很慢，放在记忆块之前，不打扰前缀缓存
+    if existing_tags:
+        system += "\n\n## 已有标签（优先复用这些写法）\n" + "、".join(f"#{t}" for t in existing_tags)
+
+    system += "\n\n## 记忆（关于这个用户，可能为空）\n" + (memory_block.strip() or "（暂无）")
+    return system, [*history, {"role": "user", "content": user_text}]
+
+
+class StreamParser:
+    """把模型的增量文本切成「可展示的回应片段」，并在最后给出归档 JSON。
+
+    协议容错：模型没写标签时，整段文本当回应、归档按空处理 —— 不回退成报错。
+    """
+
+    def __init__(self) -> None:
+        self.buf = ""
+        self.phase = "seek"          # seek → reply → archive → done
+        self.reply_text = ""
+        self.raw_archive = ""
+        self._head = ""              # 标签之前被丢掉的前缀（没守格式时兜底用）
+
+    def feed(self, delta: str) -> list[str]:
+        self.buf += delta
+        out: list[str] = []
+
+        while True:
+            if self.phase == "seek":
+                i = self.buf.find(REPLY_OPEN)
+                a = self.buf.find(ARCH_OPEN)
+
+                # 模型没写 <reply>，直接是「正文 + <archive>」——很常见（它觉得不用展开时）
+                if a >= 0 and (i < 0 or a < i):
+                    head = (self._head + self.buf[:a]).strip()
+                    self._head = ""
+                    self.buf = self.buf[a + len(ARCH_OPEN):]
+                    if head:
+                        self.reply_text = head
+                        out.append(head)
+                    self.phase = "archive"
+                    continue
+
+                if i < 0:
+                    # 还可能是标签被打断，先攒着；攒太长就当模型没守格式
+                    if len(self.buf) > 400:
+                        self._head += self.buf
+                        self.buf = ""
+                        self.phase = "raw"
+                        if self._head.strip():
+                            out.append(self._head)
+                            self.reply_text += self._head
+                        return out
+                    return out
+                self._head += self.buf[:i]            # 标签前的噪声（一般是空行）
+                self.buf = self.buf[i + len(REPLY_OPEN):]
+                self.phase = "reply"
+                continue
+
+            if self.phase == "raw":
+                if self.buf:
+                    out.append(self.buf)
+                    self.reply_text += self.buf
+                    self.buf = ""
+                return out
+
+            if self.phase == "reply":
+                j = self.buf.find(REPLY_CLOSE)
+                if j >= 0:
+                    chunk = self.buf[:j]
+                    self.buf = self.buf[j + len(REPLY_CLOSE):]
+                    if chunk and not self.reply_text:
+                        chunk = chunk.lstrip("\r\n \t")
+                    if chunk:
+                        out.append(chunk)
+                        self.reply_text += chunk
+                    self.phase = "archive"
+                    continue
+                # 末尾可能是半个 </reply>，先压住不吐
+                keep = len(REPLY_CLOSE) - 1
+                if len(self.buf) > keep:
+                    chunk = self.buf[:-keep]
+                    self.buf = self.buf[-keep:]
+                    if chunk and not self.reply_text:
+                        chunk = chunk.lstrip("\r\n \t")
+                    if chunk:
+                        out.append(chunk)
+                        self.reply_text += chunk
+                return out
+
+            if self.phase == "archive":
+                if not self.raw_archive and ARCH_OPEN in self.buf:
+                    self.buf = self.buf[self.buf.find(ARCH_OPEN) + len(ARCH_OPEN):]
+                j = self.buf.find(ARCH_CLOSE)
+                if j >= 0:
+                    self.raw_archive += self.buf[:j]
+                    self.buf = self.buf[j + len(ARCH_CLOSE):]
+                    self.phase = "done"
+                else:
+                    # 归档不大，整段攒着，不做增量解析
+                    self.raw_archive += self.buf
+                    self.buf = ""
+                return out
+
+            return out
+
+    def archive(self) -> dict[str, Any]:
+        raw = (self.raw_archive or "").strip()
+        if not raw:
+            return {}
+        if raw.startswith("```"):           # 去掉可能出现的 ```json 包裹
+            raw = raw.strip("`")
+            if raw.lower().startswith("json"):
+                raw = raw[4:]
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            a, b = raw.find("{"), raw.rfind("}")
+            if a >= 0 and b > a:
+                try:
+                    return json.loads(raw[a:b + 1])
+                except Exception:  # noqa: BLE001
+                    pass
+            log.warning("归档段解析失败，按空处理: %r", raw[:200])
+            return {}
+
+    def reply(self) -> str:
+        return (self.reply_text or "").strip()
+
+    def finalize(self) -> None:
+        """流结束时的收尾：把残留 buffer 归到正确的段。
+
+        模型有时会**只给归档、不给回应**（尤其是它判断这是问答、不用记的时候），
+        这时整段就是一段 JSON。以前这里会把 JSON 当回应丢掉，
+        结果 reply 为空 → 走 FALLBACK（remember 被强制当成 true），
+        一条"杭州明天天气怎么样"就这样进了记忆层。这条路径必须堵死。
+        """
+        if self.phase == "reply":
+            self.reply_text += self.buf
+            self.buf = ""
+            return
+        if self.phase != "seek":
+            return
+        tail = (self._head + self.buf).strip()
+        self._head = ""
+        self.buf = ""
+        if not tail:
+            return
+
+        # 情况一：正文 + <archive>（没写 <reply>）
+        a = tail.find(ARCH_OPEN)
+        if a >= 0:
+            self.reply_text = tail[:a].strip()
+            self.raw_archive = tail[a + len(ARCH_OPEN):]
+            return
+        # 情况二：只有一段 JSON（连正文都没写）
+        if tail.lstrip().startswith("{"):
+            self.raw_archive = tail
+            return
+        # 情况三：纯文本，没有归档段
+        self.reply_text = tail
+
+    def result(self) -> dict[str, Any]:
+        """合并成与旧 generate() 同形状的 dict（多一个 remember）。"""
+        self.finalize()
+        data = self.archive()
+        text = self.reply()
+        if not text:
+            # 没回应但归档可能有效（比如 remember=false 的问答）——别用 FALLBACK 覆盖它
+            return {
+                "type": str(data.get("type") or "record"),
+                "remember": bool(data.get("remember", False)),
+                "reply": "",
+                "title": None,
+                "content": None,
+                "entities": {},
+                "tags": [],
+                "merge_event_id": None,
+                "date_visit": None,
+                "workout": None,
+            }
+        return {
+            "type": str(data.get("type") or "record"),
+            "remember": bool(data.get("remember", True)),
+            "_archived": bool((self.raw_archive or "").strip()),
+            "reply": text,
+            "title": data.get("title") or None,
+            "content": str(data.get("content") or "").strip() or None,
+            "entities": data.get("entities") if isinstance(data.get("entities"), dict) else {},
+            "tags": data.get("tags") if isinstance(data.get("tags"), list) else [],
+            "merge_event_id": _clean_merge_id(data.get("merge_event_id")),
+            "date_visit": data.get("date_visit") if isinstance(data.get("date_visit"), dict) else None,
+            "workout": data.get("workout") if isinstance(data.get("workout"), dict) else None,
+        }
+
+
+async def run(
+    system: str,
+    messages: list[dict],
+    *,
+    on_delta: Callable[[str], Awaitable[None]] | None = None,
+    temperature: float = 0.6,
+) -> dict[str, Any]:
+    """跑一次生成。有 on_delta 就边生成边回调，没有就把文本收完再说。
+
+    任何失败都返回 FALLBACK —— 用户永远看不到报错。
+    """
+    parser = StreamParser()
+    try:
+        async with stream_chat(system, messages, temperature=temperature) as stream:
+            async for chunk in stream:
+                try:
+                    delta = chunk.choices[0].delta.content or ""
+                except Exception:  # noqa: BLE001
+                    delta = ""
+                if not delta:
+                    continue
+                pieces = parser.feed(delta)
+                if on_delta is not None:
+                    for piece in pieces:
+                        await on_delta(piece)
+    except AIUnavailable:
+        log.warning("流式生成不可用，走兜底")
+    except Exception as e:  # noqa: BLE001 —— 流断了：已吐出的收不回，用已有内容收尾
+        log.warning("流式生成中断: %s", e)
+
+    data = parser.result()
+    if not data.get("reply"):
+        if on_delta is not None:
+            await on_delta(FALLBACK["reply"])
+        return dict(FALLBACK)
+    return data
+
+
+CLASSIFY_SYSTEM = """你只做一件事：判断这条输入要不要记成一条「事件」。
+
+输出 JSON：{"remember": true/false, "type": "record|plan|finance|feeling|chat"}
+- true：关于他的事实、经历、身体、情绪状态、计划、目标、关系、财务、工作进展
+- false：纯问答（天气、常识、查资料）、让他做事（帮我查一下）、寒暄（在吗）、
+  讨论或评价这个系统本身、重复他说过且没有新增信息的
+拿不准就 true。type 选最贴切的一个，纯闲聊用 chat。"""
+
+
+async def classify(memory_block: str, user_text: str) -> dict[str, Any]:
+    """归档缺失时的补判。
+
+    模型有时只写回应、不写 `<archive>`（尤其是它觉得这句不用展开的时候）。
+    这种情况不能默认 remember=true —— 一句"杭州明天天气怎么样"就会进记忆层。
+    单独问一次，很便宜，而且判定质量比让主 prompt 顺带输出更稳。
+    """
+    system = CLASSIFY_SYSTEM
+    if memory_block:
+        system += "\n\n关于他（只用来判断类型）：\n" + memory_block[:600]
+    try:
+        data = await chat_json(system, [{"role": "user", "content": user_text}], temperature=0.1)
+        return {
+            "remember": bool(data.get("remember", True)),
+            "type": str(data.get("type") or "record"),
+        }
+    except Exception as e:  # noqa: BLE001
+        log.warning("记录判定失败，按要记处理: %s", e)
+        return {"remember": True, "type": "record"}
+
+
+async def quick_reply(memory_block: str, user_text: str) -> str:
+    """兜底：模型只吐了归档、没写回应时，再要一次纯文本。
+
+    不带归档要求，只让它接住这句话——这一次几乎不会再失败。
+    """
+    system = (
+        "你是他的个人秘书，只服务他一个人。用一到两句话接住他这句话，"
+        "可以带一个具体细节。不寒暄、不解释你在做什么、不复述他的话。"
+    )
+    if memory_block:
+        system += "\n\n关于他（只用得上就用）：\n" + memory_block[:1200]
+
+    buf = ""
+    try:
+        async with stream_chat(system, [{"role": "user", "content": user_text}], temperature=0.5) as stream:
+            async for ch in stream:
+                buf += ch.choices[0].delta.content or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning("兜底回应也失败: %s", e)
+    return buf.strip()
+
+
 async def generate(
     memory_block: str,
     history: list[dict],
     user_text: str,
     existing_tags: list[str] | None = None,
 ) -> dict[str, Any]:
-    system = REPLY_SYSTEM
-
-    # 软归一：把已有标签清单一起给它，要求优先复用（见设计文档 4.5）
-    # 这一块变化很慢（只有出现新话题才会变），所以放在记忆块之前，不打扰前缀缓存。
-    if existing_tags:
-        system += "\n\n## 已有标签（优先复用这些写法）\n" + "、".join(f"#{t}" for t in existing_tags)
-
-    system += "\n\n## 记忆（关于这个用户，可能为空）\n" + (memory_block.strip() or "（暂无）")
-    messages = [*history, {"role": "user", "content": user_text}]
-
-    try:
-        data = await chat_json(system, messages, temperature=0.6)
-    except AIUnavailable:
-        return dict(FALLBACK, content=user_text)
-
-    reply = str(data.get("reply") or "").strip()
-    if not reply:
-        return dict(FALLBACK, content=user_text)
-
-    date_visit = data.get("date_visit")
-    return {
-        "type": str(data.get("type") or "record"),
-        "reply": reply,
-        "title": data.get("title") or None,
-        "content": str(data.get("content") or "").strip() or user_text.strip(),
-        "entities": data.get("entities") if isinstance(data.get("entities"), dict) else {},
-        "tags": data.get("tags") if isinstance(data.get("tags"), list) else [],
-        "merge_event_id": _clean_merge_id(data.get("merge_event_id")),
-        # 只保证形状；id 校验 / 字段清洗 / 落库在 services/date_visits.py
-        "date_visit": date_visit if isinstance(date_visit, dict) else None,
-        # 同上；落库在 services/fitness.py
-        "workout": data.get("workout") if isinstance(data.get("workout"), dict) else None,
-    }
+    """非流式入口（/api/chat 与 smoke_test 用）。"""
+    system, messages = build_request(memory_block, history, user_text, existing_tags)
+    return await run(system, messages)

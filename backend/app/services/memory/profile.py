@@ -23,8 +23,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,8 +41,9 @@ from app.utils import now_local
 
 log = logging.getLogger("selfsec.memory")
 
-SECTION_KEYS = ("identity", "style", "avoid", "current", "insight")
+SECTION_KEYS = ("facts", "identity", "style", "avoid", "current", "insight")
 SECTION_LABELS = {
+    "facts": "稳定事实（人工维护，不参与迭代）",
     "identity": "身份",
     "style": "沟通与风格",
     "avoid": "回避项",
@@ -70,10 +73,12 @@ def sections_of(row: MemoryProfile | None) -> dict[str, str]:
     return {k: str(data.get(k) or "").strip() for k in SECTION_KEYS}
 
 
-def render(sections: dict[str, str]) -> str:
+def render(sections: dict[str, str], *, include_facts: bool = True) -> str:
     """分节 → 注入 Context 的文本。空节不占位（省 token）。"""
     lines: list[str] = []
     for key in SECTION_KEYS:
+        if key == "facts" and not include_facts:
+            continue
         body = (sections or {}).get(key) or ""
         if body:
             lines.append(f"{SECTION_LABELS[key]}：{body}")
@@ -154,11 +159,11 @@ def enforce_limit(sections: dict[str, str], limit: int | None = None) -> dict[st
     """硬上限。从"最可以牺牲"的节开始截断：insight → avoid → style → current → identity。"""
     cap = limit or settings.portrait_char_limit
     out = {k: (sections.get(k) or "").strip() for k in SECTION_KEYS}
-    if len(render(out)) <= cap:
+    if len(render(out, include_facts=False)) <= cap:
         return out
 
     for key in ("insight", "avoid", "style", "current", "identity"):
-        overflow = len(render(out)) - cap
+        overflow = len(render(out, include_facts=False)) - cap
         if overflow <= 0:
             break
         cur = out.get(key) or ""
@@ -244,7 +249,9 @@ async def refresh(
         return None
 
     summary = str(data.pop("summary", "") or "无变更")
-    new_sections = enforce_limit({k: str(data.get(k) or "") for k in SECTION_KEYS})
+    new_sections = enforce_limit({k: str(data.get(k) or "") for k in SECTION_KEYS if k != "facts"})
+    # facts 是人工维护的稳定层：模型不产它，也不许改写它
+    new_sections["facts"] = (prev or {}).get("facts") or load_seed().get("facts", "")
     total = await count_events(db, user_id)
     turns = await count_user_msgs(db, user_id)
     prev_sections = prev or {}
@@ -259,6 +266,8 @@ async def refresh(
     sources = dict((row.sources if row else {}) or {})
     input_ids = [e.id for e in events][-PROVENANCE_IDS:]
     for key in SECTION_KEYS:
+        if key == "facts":
+            continue
         if new_sections.get(key) != prev_sections.get(key):
             sources[key] = {"event_ids": input_ids, "updated_at": f"{now:%Y-%m-%d %H:%M:%S}"}
 
@@ -295,3 +304,99 @@ async def refresh(
     log.info("画像已迭代到 v%s（%s · 依据 %s 条事件 · %s 字）", row.version, reason, total, len(row.content or ""))
     return row
 
+# ── 画像底稿（人工维护的稳定事实层）────────────────────────────
+
+# backend/seed/portrait.md —— 手写、进仓库、可 review。
+# 它不参与迭代：模型永远不产出 facts 节，只读取它。
+SEED_PATH = Path(__file__).resolve().parents[3] / "seed" / "portrait.md"
+
+SEED_TITLES = {
+    "稳定事实": "facts",
+    "身份": "identity",
+    "沟通与风格": "style",
+    "回避项": "avoid",
+    "当前进行中": "current",
+    "结论级洞察": "insight",
+}
+
+
+def load_seed(path: Path | None = None) -> dict[str, str]:
+    """把 portrait.md 按 `## 小节` 拆成分节内容。文件不在就返回空（不报错）。"""
+    f = path or SEED_PATH
+    try:
+        text = f.read_text(encoding="utf-8")
+    except OSError:
+        log.warning("画像底稿不存在: %s", f)
+        return {}
+
+    buckets: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            buckets[current] = []
+        elif current:
+            buckets[current].append(line)
+
+    out: dict[str, str] = {}
+    for title, lines in buckets.items():
+        key = SEED_TITLES.get(title)
+        if key:
+            body = "\n".join(lines).strip()
+            if body:
+                out[key] = body
+    return out
+
+
+def _seed_hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+async def ensure_seed_portrait(db: AsyncSession, user_id: str) -> None:
+    """启动时调用：把 md 底稿灌进画像。
+
+    - 库里没有画像 → 整份底稿作为第一版（version=1）
+    - 已有画像 → **只动 facts 节**；其余 5 节除非是空的，否则不覆盖
+      （模型从真实事件里长出来的东西，不该被一份手写文档盖掉）
+    - 底稿 hash 没变就什么都不做，重启不会产生新版本
+    """
+    seed = load_seed()
+    if not seed:
+        return
+
+    facts = seed.get("facts", "")
+    digest = _seed_hash(facts)
+    row = await get(db, user_id)
+
+    if row is None:
+        db.add(
+            MemoryProfile(
+                user_id=user_id,
+                sections=seed,
+                content=render(seed),
+                summary="从画像底稿初始化",
+                version=1,
+                sources={"facts": {"seed_hash": digest, "updated_at": f"{now_local():%Y-%m-%d %H:%M:%S}"}},
+            )
+        )
+        await db.commit()
+        log.info("画像底稿已导入（首版，%s 字）", len(render(seed)))
+        return
+
+    sources = dict(row.sources or {})
+    if (sources.get("facts") or {}).get("seed_hash") == digest:
+        return
+
+    sections = sections_of(row)
+    if not sections.get("facts"):
+        for key, body in seed.items():
+            if key != "facts" and not sections.get(key):
+                sections[key] = body
+    sections["facts"] = facts
+
+    row.sections = sections
+    row.content = render(sections)
+    sources["facts"] = {"seed_hash": digest, "updated_at": f"{now_local():%Y-%m-%d %H:%M:%S}"}
+    row.sources = sources
+    await db.commit()
+    log.info("画像底稿已同步（facts %s 字）", len(facts))

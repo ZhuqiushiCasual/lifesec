@@ -57,7 +57,7 @@ docker compose up -d --build
 
 ```
 ① 输入    ② 对话接口            ③ Context 组装        ④ 记忆层            ⑤/⑥ 数据与输出
-聊天窗口 → POST /api/chat  → System Prompt (长且稳定)  4.1 画像（分 5 节）   对话 messages
+聊天窗口 → POST /api/chat/stream → System Prompt (长且稳定)  4.1 画像（5 节 + 稳定事实）  对话 messages
 定时触发   意图路由 + 编排       Memory Block（五 Block）4.2 馆藏（索引卡）    事件 events
 Hermes     生成 + 迭代时钟        当前 User Message     4.3 迭代三时钟        plans / 画像 / 索引卡
                                 4.4 初始化问卷                            → 一句话回应 + 卡片
@@ -69,6 +69,12 @@ Hermes     生成 + 迭代时钟        当前 User Message     4.3 迭代三时
   拆开会让模型重复理解同一句话，还会出现"回应说合并了、归档却新建了一条"。
   `route()` 只做本地能确定的事（判断是否在表达情绪）。
   **记忆侧的迭代（档摘要 / 画像）不在对话路径里**，由 `services/memory/lifecycle.py` 的三个时钟驱动
+- **两条对话入口共用同一套归档**：`/api/chat`（非流式，脚本与 `smoke_test` 用）与 `/api/chat/stream`（SSE，前端用）。
+  流式协议是两段式输出：先写回应（纯文本，可增量解析，`<reply>` 标签可选），再写 `<archive>{...}</archive>`。
+  增量解析在 `ai/reply.py` 的 `StreamParser`，**模型没写归档时单独补一次判定**（`ai_reply.classify`）——
+  不能默认"这条值得记"，否则一句「明天天气怎么样」就进了记忆层
+- **「值不值得记」由模型判断**（`archive.remember`）：纯问答 / 让他做事 / 寒暄 / 评价系统本身 → 只进窗口，
+  不建事件、不出卡片、不参与画像；拿不准按"记"处理。合并不受影响，仍是同一次生成里的 `merge_event_id`
 - **事件合并**（`services/records.py`）：今天已有的事件作为候选进 Context，模型返回 `merge_event_id`；
   命中就**整体替换**那条事件（`content` / `entities` / `tags` 都给合并后的完整版本，`last_at` 往后推、
   `merged_count += 1`），否则新建。**id 必须在候选集合里**，否则按新建处理——
@@ -80,7 +86,11 @@ Hermes     生成 + 迭代时钟        当前 User Message     4.3 迭代三时
   ③ `POST /api/memory/tags/merge` 或 `eval_memory.py --merge-tags` 让模型定期给归并建议
 - **记忆层 = 画像 + 馆藏**（`services/memory/`）——画像回答"你是谁"，馆藏回答"你做过什么"。
   与 ChatGPT / Claude / Hermes / Gemini 的逐项对照见 `docs/记忆-同行调研.html`
-  - `profile.py` 4.1 **画像**——**分 5 节**：identity / style / avoid / current / insight。
+  - `profile.py` 4.1 **画像**——**5 节（模型迭代）+ facts（人工维护）**：
+    identity / style / avoid / current / insight 由模型从事件里长出来；
+    **facts 来自 `backend/seed/portrait.md`**，写的是不来自对话的底色（家庭、身体、感情、钱的硬约束），
+    **不参与迭代、不计入 `PORTRAIT_CHAR_LIMIT`**，启动时按 md 的 hash 增量导入（`ensure_seed_portrait`）。
+    问卷初始化不得覆盖它（`_ORDER` 里 facts 只沿用原值）。
     各节**半衰期不同**（身份以年计、正在做的事以周计），所以分开存、只重算变了的那节；
     硬上限 `PORTRAIT_CHAR_LIMIT`（1500 字符），超了按节截断；每节带 **provenance**（来源事件 id + 更新时间）；
     变更摘要 + 版本历史（`profile_versions`）落库
@@ -120,6 +130,8 @@ Hermes     生成 + 迭代时钟        当前 User Message     4.3 迭代三时
   + 每日采集（默认 07:10，`INGEST_HOUR` / `INGEST_MINUTE`）。
   采集任务的幂等锁是 `job_runs(job=ingest_daily, period_key=day:YYYY-MM-DD)`——
   进程重启、多实例都只建一个任务。刻意不引 APScheduler
+- **前端是 4 tab 的 app 壳**：底部导航 `对话 / 攻略 / 安排 / 回看`，hash 路由（`#/today` `#/guide` `#/plan` `#/recall`），
+  对话仍是默认首屏。攻略是**呈现层**：只读 `/api/life/options`（outing / food / workout），不新建攻略表
 - **前端零依赖零构建**：`static/app.js` 渲染"我说的 + 它说的"合一的消息流，卡片是唯一的结构化输出形式
   （卡片上带 AI 生成的标签 chips；并入已有事件时卡片会标出"第 N 次补充"）。
   **洞察卡**额外分三段：总结（卡面 3 行） / 详情（弹层，`openInsight`） / 原文链接（卡面与弹层各一个入口）
@@ -128,7 +140,8 @@ Hermes     生成 + 迭代时钟        当前 User Message     4.3 迭代三时
 
 | 方法 | 路径 | 功能 |
 |---|---|---|
-| POST | `/api/chat` | **唯一入口**。意图路由 + 抽取 + 标签 + 回应（含归档决定），返回 `{reply, card, message_id, event_id, merged, date_visit_id, restaurant_id}` |
+| POST | `/api/chat` | 非流式入口。意图路由 + 抽取 + 标签 + 回应（含归档决定），返回 `{reply, card, message_id, event_id, merged, remembered, date_visit_id, restaurant_id}` |
+| POST | `/api/chat/stream` | **前端用的流式入口**（SSE）。`data: {"event":"delta","text":"…"}` 逐字吐回应，最后 `data: {"event":"done","data":{…}}` 给落库结果（与 `/api/chat` 同形） |
 | GET | `/api/messages?limit=` | 窗口流（单表 `messages`：`role=me` 我说的 + `role=secretary` 它说的） |
 | GET | `/api/messages?filter=record` | 回溯里的「事件」线：合并后的事件，带 `tags` / `merged_count` / `occurred_on` |
 | GET | `/api/messages?filter=insight` | 回溯里的「洞察」线（`messages.kind=insight`） |
@@ -202,7 +215,7 @@ events          合并后的事件  ← source=user(同一天合并的结果) / 
 plans           待办 / 目标 / 计划，从对话或安排候选长出来，可勾选
                 title / status / due_date(旧) / scheduled_on / kind(todo|goal|meal|outing|travel|workout)
                 place / ref_type+ref_id（date_menu / outing_spot / workout / event）/ meta(JSON) / source
-memory_profile  画像，单用户单行：sections(JSON 分 5 节) + sources(JSON 每节 provenance)
+memory_profile  画像，单用户单行：sections(JSON：5 节 + facts) + sources(JSON 每节 provenance)
                 + summary(最近变更摘要) + version / event_count(依据事件数) / msg_count(依据轮数)
                 content 是分节渲染后的全文（给人看 / 兜底）
 profile_versions 画像版本历史——防漂移的最后一环：每次迭代留一份，可回溯可回滚
